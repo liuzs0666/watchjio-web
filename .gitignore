@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vite/
+.DS_Store
+*.log
+coverage/
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
