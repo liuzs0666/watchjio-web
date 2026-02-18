@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { useControllerFlow } from "../context/ControllerFlowContext";
 import { httpPost } from "../lib/http";
-import { extractSessionRefFromQrPayload, parseJoinPartyRefInput } from "../lib/url";
-import type { Party, PartyMember, PlaybackSession } from "../types";
+import { parseJoinPartyRefInput } from "../lib/url";
+import { requestVlcOtpChallenge, verifyVlcOtp, VlcRemoteControlSocket } from "../lib/vlcRemote";
+import type { Party, PartyMember } from "../types";
 
 const ICON_HEADER_MINUS = "https://api.iconify.design/material-symbols/remove.svg";
 const ICON_CAMERA = "https://api.iconify.design/material-symbols/photo-camera.svg";
@@ -28,13 +29,52 @@ interface PartyAuthResponse {
   memberToken: string;
 }
 
-interface LinkPlaybackSessionResponse {
-  session: PlaybackSession;
-}
-
 interface AutoJoinLocationState {
   autoJoinPartyId?: string;
   autoJoinPartyUrl?: string;
+}
+
+function parseVlcRemoteUrlFromQrPayload(payload: string): string | null {
+  const trimmed = payload.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  try {
+    const url = new URL(trimmed);
+    const candidates = [
+      url.searchParams.get("vlcRemoteControlUrl"),
+      url.searchParams.get("vlc_remote_control_url"),
+      url.searchParams.get("remoteUrl"),
+      url.searchParams.get("remote_url"),
+      url.searchParams.get("url"),
+    ]
+      .map((value) => value?.trim())
+      .filter((value): value is string => Boolean(value));
+
+    if (candidates.length > 0) {
+      return candidates[0];
+    }
+
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    const match = trimmed.match(
+      /(?:vlcRemoteControlUrl|vlc_remote_control_url|remoteUrl|remote_url|url)=([^&\s]+)/,
+    );
+    if (match?.[1]) {
+      try {
+        return decodeURIComponent(match[1]).trim();
+      } catch {
+        return match[1].trim();
+      }
+    }
+
+    if (/^[A-Za-z0-9.-]+:\d+$/.test(trimmed)) {
+      return `http://${trimmed}`;
+    }
+
+    return null;
+  }
 }
 
 export function SetupPage() {
@@ -48,13 +88,13 @@ export function SetupPage() {
 
   const [nickname, setNickname] = useState(state.selfMember?.nickname ?? state.savedNickname ?? "");
   const [partyName, setPartyName] = useState(state.party?.partyName ?? "");
-  const [seedPhrase, setSeedPhrase] = useState(state.playbackSession?.seedPhrase ?? "");
-  const [scanPayload, setScanPayload] = useState("");
+  const [vlcRemoteControlUrl, setVlcRemoteControlUrl] = useState(state.vlcRemoteControlUrl ?? "");
 
   const [partyActionPending, setPartyActionPending] = useState<"create" | "join" | null>(null);
-  const [isLinking, setIsLinking] = useState(false);
-  const [isUnlinking, setIsUnlinking] = useState(false);
+  const [isJioPending, setIsJioPending] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
+  const [otpChallenge, setOtpChallenge] = useState<string>("");
+  const [otpCode, setOtpCode] = useState("");
   const [isEditingNickname, setIsEditingNickname] = useState(false);
   const [isUpdatingNickname, setIsUpdatingNickname] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -107,15 +147,8 @@ export function SetupPage() {
   }, [joinRefFromLocationState, joinRefFromPath]);
 
   const hasPartyContext = Boolean(state.party && state.memberToken && state.selfMember);
-  const hasLinkedSession = Boolean(state.playbackSession);
+  const hasLinkedPlayer = state.playerLinked;
   const isPartyActionPending = partyActionPending !== null;
-  const seedWordCount = seedPhrase
-    .trim()
-    .split(/\s+/)
-    .filter((word) => word.length > 0).length;
-  const hasValidSeedPhraseInput = seedWordCount === 3;
-  const hasValidQrPayload = Boolean(extractSessionRefFromQrPayload(scanPayload));
-  const isJioReady = hasValidSeedPhraseInput || hasValidQrPayload;
   const isJoinFlow = Boolean(joinRefFromUrl || state.joinPartyRef);
 
   useEffect(() => {
@@ -149,11 +182,8 @@ export function SetupPage() {
 
     const isSameParty =
       state.party?.partyId === partyId && Boolean(state.selfMember && state.memberToken);
-    const hasLinkedSessionForSameParty =
-      isSameParty &&
-      Boolean(state.playbackSession && state.playbackSession.linkedPartyId === partyId);
 
-    if (hasLinkedSessionForSameParty) {
+    if (isSameParty && state.playerLinked) {
       navigate("/control", { replace: true });
       return;
     }
@@ -165,8 +195,6 @@ export function SetupPage() {
         memberToken: state.memberToken,
       });
       setNickname(state.selfMember.nickname);
-      setSeedPhrase("");
-      setScanPayload("");
       setError(null);
       navigate("/setup", { replace: true, state: null });
       return;
@@ -227,18 +255,22 @@ export function SetupPage() {
     nickname,
     state.memberToken,
     state.party,
-    state.playbackSession,
+    state.playerLinked,
     state.selfMember,
   ]);
+
+  useEffect(() => {
+    setVlcRemoteControlUrl(state.vlcRemoteControlUrl);
+  }, [state.vlcRemoteControlUrl]);
 
   const clearSetupState = (nextNickname: string, keepNicknameEditable: boolean) => {
     actions.leaveParty(nextNickname);
     setNickname(nextNickname);
     setPartyName("");
-    setSeedPhrase("");
-    setScanPayload("");
     setError(null);
     setScanError(null);
+    setOtpChallenge("");
+    setOtpCode("");
     setIsScanning(false);
     setIsEditingNickname(keepNicknameEditable);
     setIsUpdatingNickname(false);
@@ -260,8 +292,6 @@ export function SetupPage() {
     });
     setNickname(response.self.nickname);
     setPartyName(response.party.partyName);
-    setSeedPhrase("");
-    setScanPayload("");
   };
 
   const onCreateParty = async () => {
@@ -344,125 +374,60 @@ export function SetupPage() {
     }
   };
 
-  const linkPlaybackSession = async (sessionRef: {
-    sessionId?: number;
-    seedPhrase?: string;
-    videoDurationMs?: number;
-  }) => {
-    if (!state.memberToken) {
-      setError("Create or join a party first.");
-      return;
-    }
-
-    setError(null);
-    setIsLinking(true);
-
-    try {
-      const linked = await httpPost<LinkPlaybackSessionResponse>(
-        "/api/v1/playback-sessions/link",
-        {
-          sessionId: sessionRef.sessionId,
-          seedPhrase: sessionRef.seedPhrase,
-          videoDurationMs: sessionRef.videoDurationMs,
-        },
-        {
-          memberToken: state.memberToken,
-        },
-      );
-      if (state.party && state.selfMember) {
-        actions.setParty({
-          ...state.party,
-          members: state.party.members.map((member) =>
-            member.memberId === state.selfMember?.memberId
-              ? { ...member, hasLinkedSession: true }
-              : member,
-          ),
-        });
-      }
-      actions.setPlaybackSession(linked.session);
-      setSeedPhrase(linked.session.seedPhrase);
-      setScanPayload("");
-      navigate("/control");
-    } catch (linkError) {
-      setError(linkError instanceof Error ? linkError.message : "Failed to link playback session.");
-    } finally {
-      setIsLinking(false);
-    }
-  };
-
   const onJio = async () => {
     if (!hasPartyContext) {
       setError("Create or join a party first.");
       return;
     }
-
-    if (state.playbackSession) {
-      navigate("/control");
-      return;
-    }
-
-    const parsedFromScan = extractSessionRefFromQrPayload(scanPayload);
-    if (parsedFromScan) {
-      await linkPlaybackSession(parsedFromScan);
-      return;
-    }
-
-    const trimmedSeed = seedPhrase.trim();
-    if (!trimmedSeed) {
-      setError("Enter seed phrase or scan QR payload.");
-      return;
-    }
-
-    await linkPlaybackSession({ seedPhrase: trimmedSeed });
-  };
-
-  const onUnlinkSession = async () => {
-    const sessionId = state.playbackSession?.sessionId;
-    const memberToken = state.memberToken?.trim();
-    if (sessionId === undefined) {
-      return;
-    }
-    if (!memberToken) {
-      setError("Create or join a party first.");
+    const trimmedVlcRemoteUrl = vlcRemoteControlUrl.trim();
+    if (!trimmedVlcRemoteUrl) {
+      setError("VLC remote URL is required.");
       return;
     }
 
     setError(null);
-    setIsUnlinking(true);
+    setIsJioPending(true);
+    let socket: VlcRemoteControlSocket | null = null;
     try {
-      await httpPost(
-        `/api/v1/playback-sessions/${encodeURIComponent(String(sessionId))}/unlink`,
-        undefined,
-        { memberToken },
-      );
-      if (state.party && state.selfMember && state.memberToken) {
-        const nextParty = {
-          ...state.party,
-          members: state.party.members.map((member) =>
-            member.memberId === state.selfMember?.memberId
-              ? { ...member, hasLinkedSession: false }
-              : member,
-          ),
-        };
-        const nextSelfMember =
-          nextParty.members.find((member) => member.memberId === state.selfMember?.memberId) ??
-          state.selfMember;
-        actions.setPartyContext({
-          party: nextParty,
-          selfMember: nextSelfMember,
-          memberToken: state.memberToken,
-        });
+      actions.setVlcRemoteControlUrl(trimmedVlcRemoteUrl);
+
+      if (!otpChallenge) {
+        const challenge = await requestVlcOtpChallenge(trimmedVlcRemoteUrl);
+        setOtpChallenge(challenge);
+        setOtpCode("");
+        setSnackbarMessage("OTP requested. Enter the code shown on VLC.");
+        return;
       }
-      setNickname(state.selfMember?.nickname ?? nickname.trim());
-      setSeedPhrase("");
-      setScanPayload("");
+
+      await verifyVlcOtp(trimmedVlcRemoteUrl, otpCode, otpChallenge);
+      socket = new VlcRemoteControlSocket(trimmedVlcRemoteUrl);
+      await socket.send({ message: "hello" });
+
+      actions.setPlayerLinked(true);
+      setOtpChallenge("");
+      setOtpCode("");
       setScanError(null);
       setIsScanning(false);
-    } catch (unlinkError) {
-      setError(unlinkError instanceof Error ? unlinkError.message : "Failed to unlink playback session.");
+      navigate("/control");
+    } catch (jioError) {
+      if (otpChallenge) {
+        setOtpChallenge("");
+        setOtpCode("");
+      }
+      setError(jioError instanceof Error ? jioError.message : "Failed to link player.");
     } finally {
-      setIsUnlinking(false);
+      socket?.close();
+      setIsJioPending(false);
     }
+  };
+
+  const onUnlinkPlayer = () => {
+    setError(null);
+    actions.setPlayerLinked(false);
+    setOtpChallenge("");
+    setOtpCode("");
+    setScanError(null);
+    setIsScanning(false);
   };
 
   const onCopyPartyName = async () => {
@@ -598,7 +563,17 @@ export function SetupPage() {
               return;
             }
 
-            setScanPayload(payload);
+            const remoteUrl = parseVlcRemoteUrlFromQrPayload(payload);
+            if (!remoteUrl) {
+              setScanError("Unrecognized VLC remote URL QR.");
+              return;
+            }
+
+            setVlcRemoteControlUrl(remoteUrl);
+            actions.setVlcRemoteControlUrl(remoteUrl);
+            setOtpChallenge("");
+            setOtpCode("");
+            setScanError(null);
             setIsScanning(false);
           } catch {
             // Ignore decode frame errors.
@@ -639,12 +614,6 @@ export function SetupPage() {
       window.clearTimeout(timer);
     };
   }, [snackbarMessage]);
-
-  useEffect(() => {
-    if (hasLinkedSession) {
-      setIsScanning(false);
-    }
-  }, [hasLinkedSession]);
 
   useEffect(() => {
     if (!state.party) {
@@ -801,23 +770,24 @@ export function SetupPage() {
           <div className="row-between">
             <input
               className="text-input"
-              placeholder="Show#"
-              value={seedPhrase}
-              disabled={hasLinkedSession}
+              placeholder="VLC Remote URL (http://tv-ip:port)"
+              value={vlcRemoteControlUrl}
+              disabled={hasLinkedPlayer}
               onChange={(event) => {
-                setSeedPhrase(event.target.value);
+                const nextUrl = event.target.value;
+                setVlcRemoteControlUrl(nextUrl);
+                actions.setVlcRemoteControlUrl(nextUrl);
+                setOtpChallenge("");
+                setOtpCode("");
                 setError(null);
               }}
             />
-            {hasLinkedSession ? (
+            {hasLinkedPlayer ? (
               <button
                 className="icon-button brand"
                 type="button"
-                onClick={() => {
-                  void onUnlinkSession();
-                }}
-                disabled={isUnlinking}
-                aria-label="Unlink playback session"
+                onClick={onUnlinkPlayer}
+                aria-label="Unlink player"
               >
                 <img src={ICON_CLOSE_CIRCLE} alt="" />
               </button>
@@ -829,53 +799,64 @@ export function SetupPage() {
                   setIsScanning((current) => !current);
                   setScanError(null);
                 }}
-                aria-label="Scan playback QR"
+                aria-label="Scan VLC remote URL QR"
               >
                 <img src={ICON_CAMERA} alt="" />
               </button>
             )}
           </div>
 
-          {scanPayload ? (
-            <input
-              className="text-input"
-              value={scanPayload}
-              onChange={(event) => setScanPayload(event.target.value)}
-              placeholder="QR payload"
-            />
-          ) : null}
-
           {isScanning ? (
             <div className="scanner-wrap">
               <video className="scanner-preview" ref={videoRef} muted playsInline />
-              <p className="body-secondary">Point camera to player QR code.</p>
             </div>
           ) : null}
 
-          {hasLinkedSession ? (
+          {!hasLinkedPlayer && otpChallenge ? (
+            <input
+              className="text-input"
+              placeholder="OTP (4 digits)"
+              value={otpCode}
+              onChange={(event) => {
+                if (/^\d{0,4}$/.test(event.target.value)) {
+                  setOtpCode(event.target.value);
+                }
+                setError(null);
+              }}
+            />
+          ) : null}
+
+          {hasLinkedPlayer ? (
             <button
               className="wide-button primary"
               type="button"
               onClick={() => navigate("/control")}
             >
-              Back
+              Open Control
             </button>
           ) : (
             <button
-              className={`wide-button ${isJioReady ? "primary" : "disabled-style"}`}
+              className="wide-button primary"
               type="button"
-              disabled={!hasPartyContext || !isJioReady || isLinking}
+              disabled={
+                !hasPartyContext ||
+                !vlcRemoteControlUrl.trim() ||
+                isJioPending ||
+                (otpChallenge.length > 0 && !/^\d{4}$/.test(otpCode))
+              }
               onClick={() => {
                 void onJio();
               }}
             >
-              {isLinking ? "Linking" : "Jio!"}
+              {isJioPending ? (otpChallenge ? "Linking" : "Requesting OTP") : "Link Player"}
             </button>
           )}
 
           {scanError ? <p className="error-text">{scanError}</p> : null}
           {error ? <p className="error-text">{error}</p> : null}
-          {hasLinkedSession ? <p className="body-secondary">Playback session linked.</p> : null}
+          {hasLinkedPlayer ? (
+            <p className="body-secondary">Player linked.</p>
+          ) : null}
           {snackbarMessage ? <p className="snackbar">{snackbarMessage}</p> : null}
         </div>
       </section>

@@ -13,11 +13,10 @@ import type {
   Party,
   PartyMember,
   PlaybackRunState,
-  PlaybackSession,
 } from "../types";
 import { HttpError, httpGet } from "../lib/http";
 
-const CONTROLLER_FLOW_STORAGE_KEY = "watchjio.controller.flow.v1";
+const CONTROLLER_FLOW_STORAGE_KEY = "watchjio.controller.flow.v2";
 
 const INITIAL_STATE: ControllerFlowState = {
   intent: null,
@@ -26,7 +25,8 @@ const INITIAL_STATE: ControllerFlowState = {
   party: null,
   selfMember: null,
   memberToken: null,
-  playbackSession: null,
+  playerLinked: false,
+  vlcRemoteControlUrl: "",
   personalOffsetSec: 0,
   runState: "unspecified",
   positionMs: 0,
@@ -38,7 +38,8 @@ interface ControllerFlowActions {
   setPartyContext(input: { party: Party; selfMember: PartyMember; memberToken: string }): void;
   refreshPartyContext(input: { party: Party; selfMember: PartyMember; memberToken: string }): void;
   setParty(party: Party): void;
-  setPlaybackSession(session: PlaybackSession): void;
+  setPlayerLinked(linked: boolean): void;
+  setVlcRemoteControlUrl(url: string): void;
   setPersonalOffsetSec(offsetSec: number): void;
   updateControllerState(input: {
     runState?: PlaybackRunState;
@@ -60,16 +61,6 @@ interface ControllerFlowContextValue {
 
 const ControllerFlowContext = createContext<ControllerFlowContextValue | null>(null);
 
-function normalizeParty(party: Party): Party {
-  return {
-    ...party,
-    members: party.members.map((member) => ({
-      ...member,
-      hasLinkedSession: Boolean(member.hasLinkedSession),
-    })),
-  };
-}
-
 function loadStateFromStorage(): ControllerFlowState {
   if (typeof window === "undefined") {
     return INITIAL_STATE;
@@ -82,12 +73,10 @@ function loadStateFromStorage(): ControllerFlowState {
 
   try {
     const parsed = JSON.parse(raw) as Partial<ControllerFlowState>;
-    const parsedParty = parsed.party
-      ? {
-          ...parsed.party,
-          partyName: parsed.party.partyName ?? "",
-        }
-      : null;
+    const parsedPlayerLinked = parsed.playerLinked === true;
+    const persistedPositionMs = typeof parsed.positionMs === "number" ? parsed.positionMs : 0;
+    const persistedRunState = parsed.runState ?? "unspecified";
+
     return {
       ...INITIAL_STATE,
       ...parsed,
@@ -96,15 +85,17 @@ function loadStateFromStorage(): ControllerFlowState {
         typeof parsed.savedNickname === "string"
           ? parsed.savedNickname
           : parsed.selfMember?.nickname ?? "",
-      party: parsedParty ? normalizeParty(parsedParty as Party) : null,
+      party: parsed.party ?? null,
       selfMember: parsed.selfMember ?? null,
       memberToken: parsed.memberToken ?? null,
-      playbackSession: parsed.playbackSession ?? null,
+      playerLinked: parsedPlayerLinked,
+      vlcRemoteControlUrl:
+        typeof parsed.vlcRemoteControlUrl === "string" ? parsed.vlcRemoteControlUrl : "",
       lastAction: parsed.lastAction ?? null,
       personalOffsetSec:
         typeof parsed.personalOffsetSec === "number" ? parsed.personalOffsetSec : 0,
-      positionMs: typeof parsed.positionMs === "number" ? parsed.positionMs : 0,
-      runState: parsed.runState ?? "unspecified",
+      positionMs: parsedPlayerLinked ? persistedPositionMs : 0,
+      runState: parsedPlayerLinked ? persistedRunState : "unspecified",
     };
   } catch {
     return INITIAL_STATE;
@@ -136,27 +127,20 @@ export function ControllerFlowProvider({ children }: PropsWithChildren) {
         if (cancelled) {
           return;
         }
-        const normalizedParty = normalizeParty(response.party);
 
         setState((current) => {
           if (current.memberToken?.trim() !== memberToken) {
             return current;
           }
 
-          let nextSelfMember = current.selfMember;
-          if (current.selfMember) {
-            const matched = normalizedParty.members.find(
-              (member) => member.memberId === current.selfMember?.memberId,
-            );
-            if (matched) {
-              nextSelfMember = matched;
-            }
-          }
+          const nextSelfMember = response.party.members.find(
+            (member) => member.memberId === current.selfMember?.memberId,
+          );
 
           return {
             ...current,
-            party: normalizedParty,
-            selfMember: nextSelfMember,
+            party: response.party,
+            selfMember: nextSelfMember ?? current.selfMember,
             savedNickname: nextSelfMember?.nickname ?? current.savedNickname,
           };
         });
@@ -174,6 +158,8 @@ export function ControllerFlowProvider({ children }: PropsWithChildren) {
 
             return {
               ...INITIAL_STATE,
+              vlcRemoteControlUrl: current.vlcRemoteControlUrl,
+              personalOffsetSec: current.personalOffsetSec,
               savedNickname: current.selfMember?.nickname ?? current.savedNickname,
             };
           });
@@ -195,55 +181,52 @@ export function ControllerFlowProvider({ children }: PropsWithChildren) {
         }));
       },
       setPartyContext(input) {
-        const party = normalizeParty(input.party);
         setState((current) => ({
           ...current,
           savedNickname: input.selfMember.nickname,
-          party,
+          party: input.party,
           selfMember: input.selfMember,
           memberToken: input.memberToken,
-          playbackSession: null,
+          playerLinked: false,
           runState: "unspecified",
           positionMs: 0,
           lastAction: null,
-          personalOffsetSec: 0,
         }));
       },
       refreshPartyContext(input) {
-        const party = normalizeParty(input.party);
         setState((current) => ({
           ...current,
           savedNickname: input.selfMember.nickname,
-          party,
+          party: input.party,
           selfMember: input.selfMember,
           memberToken: input.memberToken,
         }));
       },
       setParty(party) {
-        const normalizedParty = normalizeParty(party);
         setState((current) => {
-          let nextSelfMember = current.selfMember;
-          if (current.selfMember) {
-            const matched = normalizedParty.members.find(
-              (member) => member.memberId === current.selfMember?.memberId,
-            );
-            if (matched) {
-              nextSelfMember = matched;
-            }
-          }
-
+          const nextSelfMember = party.members.find(
+            (member) => member.memberId === current.selfMember?.memberId,
+          );
           return {
             ...current,
-            party: normalizedParty,
-            selfMember: nextSelfMember,
+            party,
+            selfMember: nextSelfMember ?? current.selfMember,
             savedNickname: nextSelfMember?.nickname ?? current.savedNickname,
           };
         });
       },
-      setPlaybackSession(session) {
+      setPlayerLinked(linked) {
         setState((current) => ({
           ...current,
-          playbackSession: session,
+          playerLinked: linked,
+          runState: linked ? current.runState : "unspecified",
+          positionMs: linked ? current.positionMs : 0,
+        }));
+      },
+      setVlcRemoteControlUrl(url) {
+        setState((current) => ({
+          ...current,
+          vlcRemoteControlUrl: url,
         }));
       },
       setPersonalOffsetSec(offsetSec) {
@@ -262,10 +245,12 @@ export function ControllerFlowProvider({ children }: PropsWithChildren) {
         }));
       },
       leaveParty(savedNickname = "") {
-        setState({
+        setState((current) => ({
           ...INITIAL_STATE,
+          vlcRemoteControlUrl: current.vlcRemoteControlUrl,
+          personalOffsetSec: current.personalOffsetSec,
           savedNickname: savedNickname.trim(),
-        });
+        }));
       },
     }),
     [],

@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useControllerFlow } from "../context/ControllerFlowContext";
-import { CONTROL_STATE_POLL_INTERVAL_MS, PLAYBACK_POSITION_TICK_INTERVAL_MS } from "../lib/clientConfig";
+import {
+  CONTROL_STATE_POLL_INTERVAL_MS,
+  PLAYBACK_POSITION_TICK_INTERVAL_MS,
+} from "../lib/clientConfig";
 import { httpGet, httpPost, openEventStream } from "../lib/http";
+import { VlcRemoteControlSocket } from "../lib/vlcRemote";
 import type {
   ControllerCommand,
   ControllerDownlinkEnvelope,
+  DownlinkPlaybackCommand,
   PlaybackRunState,
 } from "../types";
 
 const ICON_BACK = "https://api.iconify.design/material-symbols/arrow-back.svg";
-const ICON_REWIND_5 = "https://api.iconify.design/material-symbols/keyboard-double-arrow-left.svg";
+const ICON_REWIND_5 =
+  "https://api.iconify.design/material-symbols/keyboard-double-arrow-left.svg";
 const ICON_REWIND_1 = "https://api.iconify.design/material-symbols/chevron-left.svg";
 const ICON_PLAY = "https://api.iconify.design/material-symbols/play-circle.svg";
 const ICON_PAUSE = "https://api.iconify.design/material-symbols/pause-circle.svg";
 const ICON_FORWARD_1 = "https://api.iconify.design/material-symbols/chevron-right.svg";
-const ICON_FORWARD_5 = "https://api.iconify.design/material-symbols/keyboard-double-arrow-right.svg";
+const ICON_FORWARD_5 =
+  "https://api.iconify.design/material-symbols/keyboard-double-arrow-right.svg";
 const ICON_MINUS = "https://api.iconify.design/material-symbols/remove.svg";
 const ICON_PLUS = "https://api.iconify.design/material-symbols/add.svg";
 
@@ -25,10 +32,8 @@ interface SectionItem {
 }
 
 interface ControlPlaybackResponse {
-  sessionId: number;
   runState: PlaybackRunState;
   consensusPositionMs: number;
-  personalOffsetMs: number;
 }
 
 const BASE_SEEK_BUTTONS: Array<{
@@ -71,6 +76,8 @@ export function ControlPanelPage() {
   const navigate = useNavigate();
   const { state, actions } = useControllerFlow();
   const stateRef = useRef(state);
+  const vlcSocketRef = useRef<VlcRemoteControlSocket | null>(null);
+  const vlcSocketUrlRef = useRef<string>("");
 
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +87,8 @@ export function ControlPanelPage() {
   const [offsetInputMs, setOffsetInputMs] = useState(() =>
     String(Math.round(state.personalOffsetSec * 1000)),
   );
+  const [vlcConnected, setVlcConnected] = useState(false);
+
   const interpolationIntervalRef = useRef<number | null>(null);
   const lastSsePlaybackUpdateAtRef = useRef(0);
   const currentOffsetMs = Math.round(state.personalOffsetSec * 1000);
@@ -87,6 +96,13 @@ export function ControlPanelPage() {
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  useEffect(() => {
+    return () => {
+      vlcSocketRef.current?.close();
+      vlcSocketRef.current = null;
+    };
+  }, []);
 
   const clearInterpolationTimer = useCallback(() => {
     if (interpolationIntervalRef.current !== null) {
@@ -127,8 +143,7 @@ export function ControlPanelPage() {
     }
     return state.party.members.map((member) => {
       const suffix = member.memberId === state.selfMember?.memberId ? " (you)" : "";
-      const linkState = member.hasLinkedSession ? "Linked" : "Not linked";
-      return `${member.nickname}${suffix} - ${linkState}`;
+      return `${member.nickname}${suffix}`;
     });
   }, [state.party?.members, state.selfMember?.memberId]);
 
@@ -153,28 +168,34 @@ export function ControlPanelPage() {
     [playPauseButton],
   );
 
+  const vlcStatus = useMemo(() => {
+    if (vlcConnected) {
+      return "Connected";
+    }
+    if (state.vlcRemoteControlUrl.trim()) {
+      return "Disconnected";
+    }
+    return "Not connected";
+  }, [state.vlcRemoteControlUrl, vlcConnected]);
+
   const sectionItems: SectionItem[] = [
     {
       title: "Party Members",
       content: partyMemberList,
     },
     {
-      title: "Playback Session",
-      content: [
-        `Session: ${state.playbackSession?.sessionId ?? "-"}`,
-        `State: ${state.runState}`,
-        `Position: ${formatClock(displayPositionMs)}`,
-      ],
+      title: "Party Runtime",
+      content: [`State: ${state.runState}`, `Position: ${formatClock(displayPositionMs)}`],
     },
     {
-      title: "Actions",
-      content: "Use back button to relink a playback session or reset from setup.",
+      title: "VLC Bridge",
+      content: [`Status: ${vlcStatus}`, `Remote URL: ${state.vlcRemoteControlUrl || "-"}`],
     },
   ];
 
   const sendCommands = async (commands: ControllerCommand[], actionLabel: string) => {
-    if (!state.memberToken || !state.playbackSession) {
-      setError("Setup page is incomplete. Link playback session first.");
+    if (!state.memberToken || !state.playerLinked) {
+      setError("Setup page is incomplete. Create/join party and link a player first.");
       return;
     }
 
@@ -183,18 +204,14 @@ export function ControlPanelPage() {
 
     try {
       let latest: ControlPlaybackResponse = {
-        sessionId: state.playbackSession.sessionId,
         runState: state.runState,
         consensusPositionMs: state.positionMs,
-        personalOffsetMs: Math.round(state.personalOffsetSec * 1000),
       };
-
-      const sessionId = encodeURIComponent(String(state.playbackSession.sessionId));
 
       for (const command of commands) {
         if (command.kind === "start") {
           latest = await httpPost<ControlPlaybackResponse>(
-            `/api/v1/playback-sessions/${sessionId}/start`,
+            "/api/v1/parties/me/start",
             undefined,
             { memberToken: state.memberToken },
           );
@@ -203,25 +220,16 @@ export function ControlPanelPage() {
 
         if (command.kind === "pause") {
           latest = await httpPost<ControlPlaybackResponse>(
-            `/api/v1/playback-sessions/${sessionId}/pause`,
+            "/api/v1/parties/me/pause",
             undefined,
             { memberToken: state.memberToken },
           );
           continue;
         }
 
-        if (command.kind === "seekBy") {
-          latest = await httpPost<ControlPlaybackResponse>(
-            `/api/v1/playback-sessions/${sessionId}/seek`,
-            { deltaMs: Math.trunc(command.deltaMs) },
-            { memberToken: state.memberToken },
-          );
-          continue;
-        }
-
         latest = await httpPost<ControlPlaybackResponse>(
-          `/api/v1/playback-sessions/${sessionId}/personal-offset`,
-          { offsetMs: Math.round(command.offsetSec * 1000) },
+          "/api/v1/parties/me/seek",
+          { deltaMs: Math.trunc(command.deltaMs) },
           { memberToken: state.memberToken },
         );
       }
@@ -229,7 +237,6 @@ export function ControlPanelPage() {
       actions.updateControllerState({
         runState: latest.runState,
         positionMs: latest.consensusPositionMs,
-        personalOffsetSec: latest.personalOffsetMs / 1000,
         lastAction: actionLabel,
       });
     } catch (commandError) {
@@ -239,16 +246,19 @@ export function ControlPanelPage() {
     }
   };
 
-  const adjustOffset = async (deltaMs: number) => {
-    const nextOffsetMs = Math.round(state.personalOffsetSec * 1000 + deltaMs);
-    const nextOffsetSec = nextOffsetMs / 1000;
-    await sendCommands(
-      [{ kind: "setPersonalOffset", offsetSec: nextOffsetSec }],
-      `Offset ${nextOffsetMs > 0 ? "+" : ""}${nextOffsetMs}ms`,
-    );
+  const updateOffsetMsLocally = (nextOffsetMs: number) => {
+    actions.setPersonalOffsetSec(nextOffsetMs / 1000);
+    actions.updateControllerState({
+      lastAction: `Offset ${nextOffsetMs > 0 ? "+" : ""}${nextOffsetMs}ms`,
+    });
   };
 
-  const submitOffsetInput = async () => {
+  const adjustOffset = (deltaMs: number) => {
+    const nextOffsetMs = Math.round(state.personalOffsetSec * 1000 + deltaMs);
+    updateOffsetMsLocally(nextOffsetMs);
+  };
+
+  const submitOffsetInput = () => {
     const trimmed = offsetInputMs.trim();
     if (!/^-?\d+$/.test(trimmed)) {
       setError("Offset must be an integer in milliseconds.");
@@ -268,10 +278,7 @@ export function ControlPanelPage() {
       return;
     }
 
-    await sendCommands(
-      [{ kind: "setPersonalOffset", offsetSec: nextOffsetMs / 1000 }],
-      `Offset ${nextOffsetMs > 0 ? "+" : ""}${nextOffsetMs}ms`,
-    );
+    updateOffsetMsLocally(nextOffsetMs);
   };
 
   const onCopyPartyName = async () => {
@@ -287,20 +294,71 @@ export function ControlPanelPage() {
     }
   };
 
+  const getVlcSocket = useCallback(() => {
+    const url = stateRef.current.vlcRemoteControlUrl.trim();
+    if (!url) {
+      throw new Error("Set VLC remote URL on Setup first.");
+    }
+
+    if (!vlcSocketRef.current || vlcSocketUrlRef.current !== url) {
+      vlcSocketRef.current?.close();
+      vlcSocketRef.current = new VlcRemoteControlSocket(url);
+      vlcSocketUrlRef.current = url;
+      setVlcConnected(false);
+    }
+
+    return vlcSocketRef.current;
+  }, []);
+
+  const forwardPlaybackCommandsToVlc = useCallback(
+    async (commands: DownlinkPlaybackCommand[], personalOffsetMs: number) => {
+      if (!commands.length) {
+        return;
+      }
+      if (!vlcConnected) {
+        return;
+      }
+
+      const socket = getVlcSocket();
+
+      for (const command of commands) {
+        switch (command.kind) {
+          case "started":
+            await socket.send({ message: "play" });
+            break;
+          case "stopped":
+            await socket.send({ message: "pause" });
+            break;
+          case "seekToConsensus": {
+            const targetPositionMs = Math.max(
+              0,
+              Math.trunc(command.consensusPositionMs + personalOffsetMs),
+            );
+            await socket.send({
+              message: "set-progress",
+              id: targetPositionMs,
+            });
+            break;
+          }
+        }
+      }
+    },
+    [getVlcSocket, vlcConnected],
+  );
+
   const applyControllerDownlink = useCallback(
     (envelope: ControllerDownlinkEnvelope) => {
       const current = stateRef.current;
+      if (current.party && envelope.partyId !== current.party.partyId) {
+        return;
+      }
+
       let nextRunState = current.runState;
       let nextPositionMs = current.positionMs;
-      let nextPersonalOffsetSec = current.personalOffsetSec;
       let nextParty = current.party;
 
       for (const update of envelope.partyUpdates) {
-        if (
-          update.kind === "newParticipantJoined" ||
-          update.kind === "memberNicknameUpdated" ||
-          update.kind === "memberSessionLinkUpdated"
-        ) {
+        if (update.kind === "newParticipantJoined" || update.kind === "memberNicknameUpdated") {
           nextParty = update.party;
         }
       }
@@ -313,18 +371,8 @@ export function ControlPanelPage() {
           case "stopped":
             nextRunState = "paused";
             break;
-          case "linkSucceeded":
-            break;
-          case "seekRelative":
-            nextPositionMs = Math.max(0, nextPositionMs + Math.trunc(command.deltaMs));
-            break;
-          case "setPersonalOffset":
-            if (
-              command.memberId === current.selfMember?.memberId ||
-              command.memberNickname === current.selfMember?.nickname
-            ) {
-              nextPersonalOffsetSec = command.offsetMs / 1000;
-            }
+          case "seekToConsensus":
+            nextPositionMs = Math.max(0, Math.trunc(command.consensusPositionMs));
             break;
         }
       }
@@ -339,7 +387,18 @@ export function ControlPanelPage() {
         actions.updateControllerState({
           runState: nextRunState,
           positionMs: nextPositionMs,
-          personalOffsetSec: nextPersonalOffsetSec,
+        });
+
+        void forwardPlaybackCommandsToVlc(
+          envelope.playbackCommands,
+          Math.round(current.personalOffsetSec * 1000),
+        ).catch((forwardError) => {
+          setVlcConnected(false);
+          setError(
+            forwardError instanceof Error
+              ? `Failed to forward to VLC: ${forwardError.message}`
+              : "Failed to forward to VLC.",
+          );
         });
       }
 
@@ -348,14 +407,13 @@ export function ControlPanelPage() {
         party: nextParty,
         runState: nextRunState,
         positionMs: nextPositionMs,
-        personalOffsetSec: nextPersonalOffsetSec,
       };
     },
-    [actions, clearInterpolationTimer],
+    [actions, clearInterpolationTimer, forwardPlaybackCommandsToVlc],
   );
 
   useEffect(() => {
-    if (!state.memberToken || state.playbackSession?.sessionId === undefined) {
+    if (!state.memberToken || !state.playerLinked) {
       return;
     }
 
@@ -373,18 +431,16 @@ export function ControlPanelPage() {
 
       const current = stateRef.current;
       const memberToken = current.memberToken?.trim();
-      const sessionId = current.playbackSession?.sessionId;
-      if (!memberToken || sessionId === undefined) {
+      if (!memberToken) {
         return;
       }
 
       inFlight = true;
       const pollStartedAt = Date.now();
       try {
-        const snapshot = await httpGet<ControlPlaybackResponse>(
-          `/api/v1/playback-sessions/${encodeURIComponent(String(sessionId))}/state`,
-          { memberToken },
-        );
+        const snapshot = await httpGet<ControlPlaybackResponse>("/api/v1/parties/me/state", {
+          memberToken,
+        });
 
         if (cancelled) {
           return;
@@ -397,7 +453,6 @@ export function ControlPanelPage() {
         actions.updateControllerState({
           runState: snapshot.runState,
           positionMs: snapshot.consensusPositionMs,
-          personalOffsetSec: snapshot.personalOffsetMs / 1000,
         });
       } catch (pollError) {
         if (cancelled) {
@@ -418,16 +473,16 @@ export function ControlPanelPage() {
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [actions, state.memberToken, state.playbackSession?.sessionId, state.runState]);
+  }, [actions, state.memberToken, state.playerLinked, state.runState]);
 
   useEffect(() => {
-    const sessionId = state.playbackSession?.sessionId;
-    if (sessionId === undefined) {
+    const memberToken = state.memberToken?.trim();
+    if (!memberToken || !state.playerLinked) {
       return;
     }
 
     const subscription = openEventStream<ControllerDownlinkEnvelope>(
-      `/api/v1/playback-sessions/${encodeURIComponent(String(sessionId))}/controller/events`,
+      `/api/v1/parties/me/controller/events?memberToken=${encodeURIComponent(memberToken)}`,
       {
         onMessage: applyControllerDownlink,
         onError: (streamError) => {
@@ -439,7 +494,7 @@ export function ControlPanelPage() {
     return () => {
       subscription.close();
     };
-  }, [applyControllerDownlink, state.playbackSession?.sessionId]);
+  }, [applyControllerDownlink, state.memberToken, state.playerLinked]);
 
   useEffect(() => {
     if (!snackbarMessage) {
@@ -455,18 +510,63 @@ export function ControlPanelPage() {
     };
   }, [snackbarMessage]);
 
-  if (!state.party || !state.memberToken) {
+  useEffect(() => {
+    if (!state.playerLinked) {
+      setVlcConnected(false);
+      return;
+    }
+
+    if (!state.vlcRemoteControlUrl.trim()) {
+      setVlcConnected(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const connectBridge = async () => {
+      try {
+        const socket = getVlcSocket();
+        await socket.send({ message: "hello" });
+        if (cancelled) {
+          return;
+        }
+        setVlcConnected(true);
+      } catch (connectError) {
+        if (cancelled) {
+          return;
+        }
+        setVlcConnected(false);
+        setError((current) => {
+          if (current) {
+            return current;
+          }
+          if (connectError instanceof Error) {
+            return `VLC bridge disconnected: ${connectError.message}`;
+          }
+          return "VLC bridge disconnected.";
+        });
+      }
+    };
+
+    void connectBridge();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [getVlcSocket, state.playerLinked, state.vlcRemoteControlUrl]);
+
+  if (!state.party || !state.memberToken || !state.playerLinked) {
     return (
       <main className="figma-page">
         <header className="figma-header">
-          <button className="icon-button ghost" type="button" onClick={() => navigate("/setup")}> 
+          <button className="icon-button ghost" type="button" onClick={() => navigate("/setup")}>
             <img src={ICON_BACK} alt="" />
           </button>
         </header>
         <section className="figma-hero">
           <div className="setup-card">
-            <p className="error-text">Setup is incomplete. Please create/join party and link session first.</p>
-            <button className="wide-button primary" type="button" onClick={() => navigate("/setup")}> 
+            <p className="error-text">Setup is incomplete. Please create/join party and link a player first.</p>
+            <button className="wide-button primary" type="button" onClick={() => navigate("/setup")}>
               Back to Setup
             </button>
           </div>
@@ -524,7 +624,7 @@ export function ControlPanelPage() {
               className="icon-button subtle"
               type="button"
               onClick={() => {
-                void adjustOffset(-100);
+                adjustOffset(-100);
               }}
               disabled={isSending}
               aria-label="Decrease offset"
@@ -539,7 +639,7 @@ export function ControlPanelPage() {
               onFocus={() => setIsOffsetInputEditing(true)}
               onBlur={() => {
                 setIsOffsetInputEditing(false);
-                void submitOffsetInput();
+                submitOffsetInput();
               }}
               onChange={(event) => {
                 const nextValue = event.target.value;
@@ -568,7 +668,7 @@ export function ControlPanelPage() {
               className="icon-button subtle"
               type="button"
               onClick={() => {
-                void adjustOffset(100);
+                adjustOffset(100);
               }}
               disabled={isSending}
               aria-label="Increase offset"
@@ -576,6 +676,10 @@ export function ControlPanelPage() {
               <img src={ICON_PLUS} alt="" />
             </button>
           </div>
+        </div>
+
+        <div className="field-stack">
+          <p className="body-secondary">VLC bridge status: {vlcStatus}</p>
         </div>
 
         <div className="section-list">
@@ -601,3 +705,4 @@ export function ControlPanelPage() {
     </main>
   );
 }
+

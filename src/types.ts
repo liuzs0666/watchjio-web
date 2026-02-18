@@ -6,7 +6,6 @@ export interface PartyMember {
   memberId: string;
   nickname: string;
   joinedAt: string;
-  hasLinkedSession: boolean;
 }
 
 export interface Party {
@@ -15,15 +14,6 @@ export interface Party {
   shareUrl: string;
   createdAt: string;
   members: PartyMember[];
-}
-
-export interface PlaybackSession {
-  sessionId: number;
-  seedPhrase: string;
-  createdAt: string;
-  expiresAt: string;
-  linkedPartyId: string;
-  videoDurationMs?: number;
 }
 
 export interface JoinPartyRef {
@@ -38,7 +28,8 @@ export interface ControllerFlowState {
   party: Party | null;
   selfMember: PartyMember | null;
   memberToken: string | null;
-  playbackSession: PlaybackSession | null;
+  playerLinked: boolean;
+  vlcRemoteControlUrl: string;
   personalOffsetSec: number;
   runState: PlaybackRunState;
   positionMs: number;
@@ -48,19 +39,14 @@ export interface ControllerFlowState {
 export type ControllerCommand =
   | { kind: "start" }
   | { kind: "pause" }
-  | { kind: "seekBy"; deltaMs: number }
-  | { kind: "setPersonalOffset"; offsetSec: number };
+  | { kind: "seekBy"; deltaMs: number };
 
 export type DownlinkPlaybackCommand =
   | { kind: "started" }
   | { kind: "stopped" }
-  | { kind: "linkSucceeded" }
-  | { kind: "seekRelative"; deltaMs: number }
   | {
-      kind: "setPersonalOffset";
-      memberId: string;
-      memberNickname: string;
-      offsetMs: number;
+      kind: "seekToConsensus";
+      consensusPositionMs: number;
     };
 
 export type PartyNicknameUpdate = {
@@ -71,20 +57,12 @@ export type PartyNicknameUpdate = {
   newNickname: string;
 };
 
-export type PartyMemberSessionLinkUpdate = {
-  kind: "memberSessionLinkUpdated";
-  party: Party;
-  memberId: string;
-  hasLinkedSession: boolean;
-};
-
 export type PartyUpdate =
   | { kind: "newParticipantJoined"; party: Party }
-  | PartyNicknameUpdate
-  | PartyMemberSessionLinkUpdate;
+  | PartyNicknameUpdate;
 
 export interface ControllerDownlinkEnvelope {
-  sessionId: number;
+  partyId: string;
   batchSequence: number;
   partyUpdates: PartyUpdate[];
   playbackCommands: DownlinkPlaybackCommand[];
